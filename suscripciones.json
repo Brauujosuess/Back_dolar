@@ -1,0 +1,25 @@
+[
+  {
+    "subscription": {
+      "endpoint": "https://fcm.googleapis.com/fcm/send/epj51gKPp3c:APA91bFhJLCOPIBPRZrTL6TLPFB17e9WJWAN1_6CsXoBnia2JXPO5LzHB33AHHylZ1LM8ElxthMdX9zwkiRDY01_h6-S1E-01VMjfoqsrILAAPJ-HVaONMnJ4imIiQuu4odaDDJG6MZn",
+      "expirationTime": null,
+      "keys": {
+        "p256dh": "BMWYqHTFLjn2zz4EoJHIcdnIPT9u3IPp_Bviu-CF35Z4Qa4yP3YgORVgSgGanawS2eQOyzCzZ-zatKPpu7624WQ",
+        "auth": "nndAZyV5YVsP1jcHnoMcew"
+      }
+    },
+    "prefs": {
+      "resumenDiario": true,
+      "baratoCaro": true,
+      "umbralBarato": 3.5,
+      "umbralCaro": 3.5,
+      "volatilidad": true,
+      "precios": []
+    },
+    "estado": {
+      "disparados": {},
+      "zona": "caro",
+      "nivel": "normal"
+    }
+  }
+]
