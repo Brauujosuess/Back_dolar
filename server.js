@@ -577,6 +577,154 @@ app.get("/api/revisar", async (req, res) => {
     res.json(await revisarDolar({ forzarHorario: req.query.forzar === "1" }));
 });
 
+// ================== DIVISAS Y METALES ==================
+// Divisas: Frankfurter (tasas de referencia del BCE, gratis, sin llave)
+// Metales: gold-api.com (gratis, sin llave)
+const DIVISAS_EXTRA = [
+    { codigo: "EUR", nombre: "Euro", bandera: "🇪🇺", unidad: 1 },
+    { codigo: "GBP", nombre: "Libra esterlina", bandera: "🇬🇧", unidad: 1 },
+    { codigo: "CAD", nombre: "Dólar canadiense", bandera: "🇨🇦", unidad: 1 },
+    { codigo: "JPY", nombre: "Yen japonés", bandera: "🇯🇵", unidad: 100 },
+    { codigo: "CNY", nombre: "Yuan chino", bandera: "🇨🇳", unidad: 1 }
+];
+const GRAMOS_POR_ONZA = 31.1035;
+const GRAMOS_ORO_CENTENARIO = 37.5; // oro fino de un Centenario
+
+const ARCHIVO_METALES = path.join(DATA_DIR, "metales.json");
+const cacheDivisas = { hora: 0, datos: null };
+const cacheMetales = { hora: 0, datos: null };
+
+async function pedirJSON(url) {
+    const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+}
+
+function fechaMexico() {
+    return new Date().toLocaleDateString("en-CA", { timeZone: "America/Mexico_City" });
+}
+
+// Dólar (Banxico FIX) + otras divisas en pesos
+async function obtenerDivisas() {
+    if (cacheDivisas.datos && Date.now() - cacheDivisas.hora < 30 * 60 * 1000) return cacheDivisas.datos;
+
+    const lista = [];
+
+    // 1) Dólar: FIX de Banxico (el mismo del resto de la app)
+    const serie = await obtenerSerie(SERIE_ID);
+    if (serie) {
+        const { diario } = procesarDatos(serie);
+        const hoy = diario[diario.length - 1];
+        const ayer = diario[diario.length - 2];
+        lista.push({
+            codigo: "USD", nombre: "Dólar estadounidense", bandera: "🇺🇸", unidad: 1,
+            precio_mxn: hoy.valor, cambio_pct: (hoy.valor / ayer.valor - 1) * 100,
+            fecha: hoy.fecha, fuente: "Banxico (FIX)"
+        });
+    }
+
+    // 2) Resto: tasas de referencia del BCE vía Frankfurter
+    try {
+        const desde = new Date(Date.now() - 12 * 86400000).toISOString().slice(0, 10);
+        const hasta = new Date().toISOString().slice(0, 10);
+        const simbolos = ["MXN", ...DIVISAS_EXTRA.map(d => d.codigo)].join(",");
+        const json = await pedirJSON(`https://api.frankfurter.dev/v1/${desde}..${hasta}?base=USD&symbols=${simbolos}`);
+        const fechas = Object.keys(json.rates).sort();
+        const ultima = json.rates[fechas[fechas.length - 1]];
+        const previa = fechas.length > 1 ? json.rates[fechas[fechas.length - 2]] : null;
+        DIVISAS_EXTRA.forEach(d => {
+            if (!ultima[d.codigo] || !ultima.MXN) return;
+            const mxn = ultima.MXN / ultima[d.codigo];                          // pesos por 1 unidad
+            const mxnPrevio = previa ? previa.MXN / previa[d.codigo] : null;
+            lista.push({
+                ...d,
+                precio_mxn: mxn * d.unidad,
+                cambio_pct: mxnPrevio ? (mxn / mxnPrevio - 1) * 100 : null,
+                fecha: fechas[fechas.length - 1],
+                fuente: "BCE (referencia)"
+            });
+        });
+    } catch (e) {
+        console.log("Error consultando divisas:", e.message);
+    }
+
+    if (lista.length) {
+        cacheDivisas.hora = Date.now();
+        cacheDivisas.datos = lista;
+    }
+    return lista;
+}
+
+// Oro y plata (precio internacional en dólares por onza troy)
+async function obtenerMetales(fixUSD) {
+    if (cacheMetales.datos && Date.now() - cacheMetales.hora < 10 * 60 * 1000) return cacheMetales.datos;
+
+    const definicion = [
+        { codigo: "XAU", nombre: "Oro", emoji: "🥇" },
+        { codigo: "XAG", nombre: "Plata", emoji: "🥈" }
+    ];
+    const historial = leerJSON(ARCHIVO_METALES, { dias: {} });
+    const hoy = fechaMexico();
+    const lista = [];
+
+    for (const m of definicion) {
+        try {
+            const json = await pedirJSON(`https://api.gold-api.com/price/${m.codigo}`);
+            const usd = Number(json.price);
+            if (!usd) continue;
+
+            // cambio frente al último precio guardado de un día anterior
+            const diasPrevios = Object.keys(historial.dias).filter(d => d < hoy).sort();
+            const previo = diasPrevios.length ? historial.dias[diasPrevios[diasPrevios.length - 1]][m.codigo] : null;
+            historial.dias[hoy] = { ...(historial.dias[hoy] || {}), [m.codigo]: usd };
+
+            lista.push({
+                ...m,
+                usd_onza: usd,
+                mxn_onza: fixUSD ? usd * fixUSD : null,
+                mxn_gramo: fixUSD ? (usd * fixUSD) / GRAMOS_POR_ONZA : null,
+                cambio_pct: previo ? (usd / previo - 1) * 100 : null,
+                actualizado: json.updatedAt || null
+            });
+        } catch (e) {
+            console.log(`Error consultando ${m.nombre}:`, e.message);
+        }
+    }
+
+    // conserva solo los últimos 10 días
+    Object.keys(historial.dias).sort().slice(0, -10).forEach(d => delete historial.dias[d]);
+    try { guardarJSON(ARCHIVO_METALES, historial); } catch (e) { /* sin permiso de escritura: se ignora */ }
+
+    if (lista.length) {
+        cacheMetales.hora = Date.now();
+        cacheMetales.datos = lista;
+    }
+    return lista;
+}
+
+app.get("/api/divisas", async (req, res) => {
+    const divisas = await obtenerDivisas();
+    const usd = divisas.find(d => d.codigo === "USD");
+    const metales = await obtenerMetales(usd ? usd.precio_mxn : null);
+
+    if (!divisas.length && !metales.length) {
+        return res.status(502).json({ error: "No se pudieron obtener divisas ni metales" });
+    }
+
+    const oro = metales.find(m => m.codigo === "XAU");
+    const plata = metales.find(m => m.codigo === "XAG");
+    res.json({
+        actualizado: new Date().toISOString(),
+        divisas,
+        metales,
+        referencias: {
+            centenario_mxn: oro && oro.mxn_gramo ? oro.mxn_gramo * GRAMOS_ORO_CENTENARIO : null,
+            onza_plata_mxn: plata ? plata.mxn_onza : null
+        },
+        nota: "Precios de referencia. En casas de cambio y joyerías el precio de compra y de venta es distinto e incluye su margen."
+    });
+});
+
 // Servidor
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
