@@ -576,7 +576,6 @@ app.get("/api/revisar", async (req, res) => {
     }
     res.json(await revisarDolar({ forzarHorario: req.query.forzar === "1" }));
 });
-
 // ================== DIVISAS Y METALES ==================
 // Divisas: Frankfurter (tasas de referencia del BCE, gratis, sin llave)
 // Metales: gold-api.com (gratis, sin llave)
@@ -591,8 +590,9 @@ const GRAMOS_POR_ONZA = 31.1035;
 const GRAMOS_ORO_CENTENARIO = 37.5; // oro fino de un Centenario
 
 const ARCHIVO_METALES = path.join(DATA_DIR, "metales.json");
-const cacheDivisas = { hora: 0, datos: null };
-const cacheMetales = { hora: 0, datos: null };
+const cacheDivisas = { expira: 0, datos: null };
+const cacheMetales = { expira: 0, datos: null };
+let erroresMetales = [];
 
 async function pedirJSON(url) {
     const res = await fetch(url, { signal: AbortSignal.timeout(8000) });
@@ -605,10 +605,14 @@ function fechaMexico() {
 }
 
 // Dólar (Banxico FIX) + otras divisas en pesos
+const HOSTS_FRANKFURTER = ["https://api.frankfurter.dev/v1", "https://api.frankfurter.app"]; // el 2º es el dominio anterior
+let erroresDivisas = [];
+
 async function obtenerDivisas() {
-    if (cacheDivisas.datos && Date.now() - cacheDivisas.hora < 30 * 60 * 1000) return cacheDivisas.datos;
+    if (cacheDivisas.datos && Date.now() < cacheDivisas.expira) return cacheDivisas.datos;
 
     const lista = [];
+    erroresDivisas = [];
 
     // 1) Dólar: FIX de Banxico (el mismo del resto de la app)
     const serie = await obtenerSerie(SERIE_ID);
@@ -621,21 +625,33 @@ async function obtenerDivisas() {
             precio_mxn: hoy.valor, cambio_pct: (hoy.valor / ayer.valor - 1) * 100,
             fecha: hoy.fecha, fuente: "Banxico (FIX)"
         });
+    } else {
+        erroresDivisas.push("Banxico: sin datos");
     }
 
-    // 2) Resto: tasas de referencia del BCE vía Frankfurter
-    try {
-        const desde = new Date(Date.now() - 12 * 86400000).toISOString().slice(0, 10);
-        const hasta = new Date().toISOString().slice(0, 10);
-        const simbolos = ["MXN", ...DIVISAS_EXTRA.map(d => d.codigo)].join(",");
-        const json = await pedirJSON(`https://api.frankfurter.dev/v1/${desde}..${hasta}?base=USD&symbols=${simbolos}`);
+    // 2) Resto: tasas de referencia del BCE vía Frankfurter (prueba un dominio y, si falla, el otro)
+    const desde = new Date(Date.now() - 12 * 86400000).toISOString().slice(0, 10);
+    const hasta = new Date().toISOString().slice(0, 10);
+    const simbolos = ["MXN", ...DIVISAS_EXTRA.map(d => d.codigo)].join(",");
+    let json = null;
+    for (const host of HOSTS_FRANKFURTER) {
+        try {
+            json = await pedirJSON(`${host}/${desde}..${hasta}?base=USD&symbols=${simbolos}`);
+            break;
+        } catch (e) {
+            const msg = `${host}: ${e.message}`;
+            erroresDivisas.push(msg);
+            console.log("Error consultando divisas ->", msg);
+        }
+    }
+    if (json && json.rates) {
         const fechas = Object.keys(json.rates).sort();
         const ultima = json.rates[fechas[fechas.length - 1]];
         const previa = fechas.length > 1 ? json.rates[fechas[fechas.length - 2]] : null;
         DIVISAS_EXTRA.forEach(d => {
             if (!ultima[d.codigo] || !ultima.MXN) return;
             const mxn = ultima.MXN / ultima[d.codigo];                          // pesos por 1 unidad
-            const mxnPrevio = previa ? previa.MXN / previa[d.codigo] : null;
+            const mxnPrevio = previa && previa[d.codigo] && previa.MXN ? previa.MXN / previa[d.codigo] : null;
             lista.push({
                 ...d,
                 precio_mxn: mxn * d.unidad,
@@ -644,20 +660,21 @@ async function obtenerDivisas() {
                 fuente: "BCE (referencia)"
             });
         });
-    } catch (e) {
-        console.log("Error consultando divisas:", e.message);
     }
 
+    // lista completa: se guarda 30 min. Incompleta: solo 1 min, para reintentar pronto
+    const completa = lista.length === DIVISAS_EXTRA.length + 1;
     if (lista.length) {
-        cacheDivisas.hora = Date.now();
         cacheDivisas.datos = lista;
+        cacheDivisas.expira = Date.now() + (completa ? 30 * 60 * 1000 : 60 * 1000);
     }
     return lista;
 }
 
 // Oro y plata (precio internacional en dólares por onza troy)
 async function obtenerMetales(fixUSD) {
-    if (cacheMetales.datos && Date.now() - cacheMetales.hora < 10 * 60 * 1000) return cacheMetales.datos;
+    if (cacheMetales.datos && Date.now() < cacheMetales.expira) return cacheMetales.datos;
+    erroresMetales = [];
 
     const definicion = [
         { codigo: "XAU", nombre: "Oro", emoji: "🥇" },
@@ -687,6 +704,7 @@ async function obtenerMetales(fixUSD) {
                 actualizado: json.updatedAt || null
             });
         } catch (e) {
+            erroresMetales.push(`${m.nombre}: ${e.message}`);
             console.log(`Error consultando ${m.nombre}:`, e.message);
         }
     }
@@ -696,8 +714,8 @@ async function obtenerMetales(fixUSD) {
     try { guardarJSON(ARCHIVO_METALES, historial); } catch (e) { /* sin permiso de escritura: se ignora */ }
 
     if (lista.length) {
-        cacheMetales.hora = Date.now();
         cacheMetales.datos = lista;
+        cacheMetales.expira = Date.now() + (lista.length === definicion.length ? 10 * 60 * 1000 : 60 * 1000);
     }
     return lista;
 }
@@ -717,6 +735,7 @@ app.get("/api/divisas", async (req, res) => {
         actualizado: new Date().toISOString(),
         divisas,
         metales,
+        errores: [...erroresDivisas, ...erroresMetales],
         referencias: {
             centenario_mxn: oro && oro.mxn_gramo ? oro.mxn_gramo * GRAMOS_ORO_CENTENARIO : null,
             onza_plata_mxn: plata ? plata.mxn_onza : null
@@ -724,7 +743,6 @@ app.get("/api/divisas", async (req, res) => {
         nota: "Precios de referencia. En casas de cambio y joyerías el precio de compra y de venta es distinto e incluye su margen."
     });
 });
-
 // Servidor
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
