@@ -11,7 +11,6 @@ app.use(cors());
 app.use(express.json());
 
 // --- CONFIGURACIÓN ---
-// El token ahora vive en el archivo .env  ->  BANXICO_TOKEN=tu_token_nuevo
 const BANXICO_TOKEN = process.env.BANXICO_TOKEN;
 if (!BANXICO_TOKEN) {
     console.log("⚠️  Falta BANXICO_TOKEN en el archivo .env");
@@ -19,9 +18,8 @@ if (!BANXICO_TOKEN) {
 
 const SERIE_ID = "SF43718"; // Dólar FIX
 const FECHA_INICIO = "1993-01-04";
-const fechaFin = () => new Date().toISOString().slice(0, 10); // se calcula en cada consulta
+const fechaFin = () => new Date().toISOString().slice(0, 10);
 
-// Series extra (confirma los IDs en el catálogo SIE de Banxico)
 const SERIES = {
     dolar: "SF43718",
     tiie28: "SF43783",
@@ -30,11 +28,10 @@ const SERIES = {
     reservas: "SF110168"
 };
 
-// --- CACHÉ (6 horas) para no consultar a Banxico en cada petición ---
+// --- CACHÉ (6 horas) ---
 const CACHE_MS = 6 * 60 * 60 * 1000;
-const cache = {}; // { idSerie: { hora, datos } }
+const cache = {};
 
-// 👉 Obtener una serie de Banxico (con caché)
 function obtenerSerie(id, forzar = false) {
     return new Promise((resolve) => {
         const guardado = cache[id];
@@ -76,32 +73,28 @@ function obtenerSerie(id, forzar = false) {
     });
 }
 
-// 👉 Función original (la usan los endpoints diario y anual)
 function obtenerDatosBanxico(callback) {
     obtenerSerie(SERIE_ID).then(callback);
 }
 
-// 👉 Convertir "dd/mm/yyyy" a "yyyy-mm-dd"
 function formatearFecha(fecha) {
     const [dia, mes, anio] = fecha.split("/");
     return `${anio}-${mes}-${dia}`;
 }
 
-// 👉 Convertir el dato a número (Banxico a veces manda "N/E" o comas)
 function parsearValor(dato) {
     if (dato === "N/E") return null;
     const valor = parseFloat(String(dato).replace(/,/g, ""));
     return isNaN(valor) ? null : valor;
 }
 
-// 👉 Procesar datos: diario + anual
 function procesarDatos(serie) {
     let diario = [];
     let anual = {};
 
     serie.forEach(item => {
         const valor = parsearValor(item.dato);
-        if (valor === null) return; // saltar días sin dato
+        if (valor === null) return;
 
         const anio = item.fecha.split("/")[2];
 
@@ -123,7 +116,6 @@ function procesarDatos(serie) {
     return { diario, anualFinal };
 }
 
-// 👉 Unir todas las series por fecha
 async function obtenerCompleto() {
     const nombres = Object.keys(SERIES);
     const resultados = await Promise.all(nombres.map(n => obtenerSerie(SERIES[n])));
@@ -161,7 +153,7 @@ app.get("/api/dolar/anual", (req, res) => {
     });
 });
 
-// 👉 Endpoint completo: dólar + TIIE + CETES + INPC + reservas
+// 👉 Endpoint completo
 app.get("/api/dolar/completo", async (req, res) => {
     const { lista, fallidas } = await obtenerCompleto();
     if (lista.length === 0) {
@@ -171,9 +163,8 @@ app.get("/api/dolar/completo", async (req, res) => {
     res.json(lista);
 });
 
-// 👉 Armar el dataset limpio para entrenar el modelo
-const FECHA_MIN_DATASET = "2000-01-01"; // desde aquí existen todas las variables
-const REZAGO_DIAS = { tiie28: 1, cetes28: 1, inpc: 40, reservas: 40 }; // días de publicación
+const FECHA_MIN_DATASET = "2000-01-01";
+const REZAGO_DIAS = { tiie28: 1, cetes28: 1, inpc: 40, reservas: 40 };
 
 function sumarDias(fecha, dias) {
     const d = new Date(fecha + "T00:00:00Z");
@@ -184,7 +175,6 @@ function sumarDias(fecha, dias) {
 function construirDataset(lista) {
     const columnas = Object.keys(REZAGO_DIAS);
 
-    // cada serie lenta, con su fecha desplazada a la fecha real de publicación
     const series = {};
     columnas.forEach(col => {
         series[col] = lista
@@ -204,7 +194,6 @@ function construirDataset(lista) {
         let completa = true;
 
         columnas.forEach(col => {
-            // avanzar al último dato ya publicado en esa fecha
             while (
                 punteros[col] + 1 < series[col].length &&
                 series[col][punteros[col] + 1].fecha <= f.fecha
@@ -221,7 +210,6 @@ function construirDataset(lista) {
     return filas;
 }
 
-// 👉 Endpoint CSV limpio: sin huecos, con rezagos, listo para Colab
 app.get("/api/dolar/csv", async (req, res) => {
     const { lista } = await obtenerCompleto();
     if (lista.length === 0) {
@@ -234,7 +222,6 @@ app.get("/api/dolar/csv", async (req, res) => {
     res.send([cols.join(","), ...filas].join("\n"));
 });
 
-// 👉 Endpoint CSV crudo: tal como llega de Banxico, con huecos
 app.get("/api/dolar/csv-crudo", async (req, res) => {
     const { lista, nombres } = await obtenerCompleto();
     if (lista.length === 0) {
@@ -257,11 +244,9 @@ function calcularPanel(diario) {
     const n = precios.length;
     if (n < 300) return null;
 
-    // retornos logarítmicos diarios
     const ret = [0];
     for (let i = 1; i < n; i++) ret.push(Math.log(precios[i] / precios[i - 1]));
 
-    // volatilidad diaria con promedio móvil exponencial (EWMA, lambda = 0.94)
     const sigma = [];
     let varianza = ret[1] * ret[1];
     for (let i = 1; i < n; i++) {
@@ -270,12 +255,10 @@ function calcularPanel(diario) {
     }
     const sigmaHoy = sigma[n - 1];
 
-    // nivel de riesgo: la volatilidad de hoy comparada con los últimos 5 años
     const ventana = sigma.slice(-1260).filter(v => v !== undefined);
     const percentilVol = (ventana.filter(v => v <= sigmaHoy).length / ventana.length) * 100;
     const nivel = percentilVol < 33 ? "tranquila" : percentilVol < 67 ? "normal" : "volátil";
 
-    // precio vs promedios y rango del último año
     const hoy = precios[n - 1];
     const m20 = media(precios.slice(-20));
     const m60 = media(precios.slice(-60));
@@ -283,7 +266,6 @@ function calcularPanel(diario) {
     const min = Math.min(...anio);
     const max = Math.max(...anio);
 
-    // rangos esperados (80 % de probabilidad histórica)
     const Z80 = 1.2816;
     const rango = dias => ({
         dias,
@@ -315,7 +297,6 @@ function calcularPanel(diario) {
     };
 }
 
-// 👉 Endpoint del panel
 app.get("/api/dolar/panel", (req, res) => {
     obtenerDatosBanxico((serie) => {
         if (!serie) return res.status(500).json({ error: "No se pudo obtener datos" });
@@ -327,7 +308,6 @@ app.get("/api/dolar/panel", (req, res) => {
 });
 
 // ================== NOTIFICACIONES PUSH Y ALERTAS ==================
-// Variables en .env:  VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT, CRON_SECRET, DATA_DIR (opcional)
 const DATA_DIR = process.env.DATA_DIR || __dirname;
 const ARCHIVO_SUSCRIPCIONES = path.join(DATA_DIR, "suscripciones.json");
 const ARCHIVO_ESTADO = path.join(DATA_DIR, "estado.json");
@@ -357,10 +337,10 @@ function guardarJSON(archivo, datos) {
 const PREFS_POR_DEFECTO = {
     resumenDiario: true,
     baratoCaro: true,
-    umbralBarato: 3,   // % por debajo del promedio de 60 días
-    umbralCaro: 3,     // % por encima del promedio de 60 días
+    umbralBarato: 3,
+    umbralCaro: 3,
     volatilidad: true,
-    precios: []        // [{ tipo: "debajo" | "encima", precio: 19.5 }]
+    precios: []
 };
 
 function limpiarPrefs(entrada) {
@@ -379,7 +359,6 @@ function limpiarPrefs(entrada) {
     };
 }
 
-// 👉 Decide qué notificaciones corresponden. Modifica sub.estado (para no repetir alertas).
 function evaluarReglas(panel, sub) {
     const prefs = sub.prefs;
     const est = sub.estado || (sub.estado = { disparados: {} });
@@ -390,7 +369,6 @@ function evaluarReglas(panel, sub) {
     const nivel = panel.volatilidad.nivel;
     const fmt = n => `$${n.toFixed(2)}`;
 
-    // Resumen diario
     if (prefs.resumenDiario) {
         const r5 = panel.rangos[0];
         const signo = panel.cambio_1d_pct > 0 ? "+" : "";
@@ -401,7 +379,6 @@ function evaluarReglas(panel, sub) {
         });
     }
 
-    // Barato / caro frente al promedio de 60 días (solo avisa al entrar a la zona)
     if (prefs.baratoCaro) {
         const zona = dist60 <= -prefs.umbralBarato ? "barato" : dist60 >= prefs.umbralCaro ? "caro" : "normal";
         if (est.zona !== undefined && zona !== est.zona) {
@@ -422,7 +399,6 @@ function evaluarReglas(panel, sub) {
         est.zona = zona;
     }
 
-    // Volatilidad (solo avisa al pasar a "volátil")
     if (prefs.volatilidad) {
         if (est.nivel !== undefined && nivel === "volátil" && est.nivel !== "volátil") {
             mensajes.push({
@@ -434,7 +410,6 @@ function evaluarReglas(panel, sub) {
         est.nivel = nivel;
     }
 
-    // Precios objetivo (avisa una vez; se rearma cuando el precio sale de la condición)
     prefs.precios.forEach(obj => {
         const clave = `${obj.tipo}_${obj.precio}`;
         const cumple = obj.tipo === "debajo" ? precio <= obj.precio : precio >= obj.precio;
@@ -447,7 +422,6 @@ function evaluarReglas(panel, sub) {
         }
         est.disparados[clave] = cumple;
     });
-    // Si el precio objetivo se agregó recién y ya se cumple, queda marcado sin avisar
     Object.keys(est.disparados).forEach(k => {
         if (!prefs.precios.some(o => `${o.tipo}_${o.precio}` === k)) delete est.disparados[k];
     });
@@ -455,7 +429,6 @@ function evaluarReglas(panel, sub) {
     return mensajes;
 }
 
-// Marca como "ya cumplidos" los precios objetivo nuevos, para no avisar al instante
 function inicializarObjetivos(panel, sub) {
     const est = sub.estado || (sub.estado = { disparados: {} });
     est.disparados = est.disparados || {};
@@ -478,7 +451,6 @@ async function enviarPush(sub, mensaje) {
     }
 }
 
-// 👉 Solo revisa de lunes a viernes, de 11:30 a 20:00 (hora de Ciudad de México)
 function enHorarioDeRevision() {
     const partes = new Intl.DateTimeFormat("en-US", {
         timeZone: "America/Mexico_City", weekday: "short", hour: "numeric", minute: "numeric", hour12: false
@@ -494,7 +466,7 @@ async function revisarDolar({ forzarHorario = false } = {}) {
     if (!forzarHorario && !enHorarioDeRevision()) return { ok: true, motivo: "fuera de horario" };
     revisando = true;
     try {
-        const serie = await obtenerSerie(SERIE_ID, true); // sin caché: busca el dato más reciente
+        const serie = await obtenerSerie(SERIE_ID, true);
         if (!serie) return { ok: false, motivo: "no se pudo consultar Banxico" };
         const { diario } = procesarDatos(serie);
         const panel = calcularPanel(diario);
@@ -525,7 +497,6 @@ async function revisarDolar({ forzarHorario = false } = {}) {
     }
 }
 
-// 👉 Endpoints push
 app.get("/api/push/clave", (req, res) => {
     if (!PUSH_ACTIVO) return res.status(503).json({ error: "Notificaciones no configuradas en el servidor" });
     res.json({ clave: process.env.VAPID_PUBLIC_KEY });
@@ -540,7 +511,6 @@ app.post("/api/push/suscribir", async (req, res) => {
     const i = subs.findIndex(s => s.subscription.endpoint === subscription.endpoint);
     nueva.estado = i >= 0 ? subs[i].estado : { disparados: {} };
 
-    // para no avisar al instante, toma el estado actual del dólar como punto de partida
     const serie = await obtenerSerie(SERIE_ID);
     const panel = serie ? calcularPanel(procesarDatos(serie).diario) : null;
     if (panel) inicializarObjetivos(panel, nueva);
@@ -569,16 +539,14 @@ app.post("/api/push/probar", async (req, res) => {
     res.json({ ok: r === true });
 });
 
-// 👉 Para hospedajes que se duermen: un cron externo (ej. cron-job.org) llama esto cada 15 min
 app.get("/api/revisar", async (req, res) => {
     if (!process.env.CRON_SECRET || req.query.clave !== process.env.CRON_SECRET) {
         return res.status(401).json({ error: "No autorizado" });
     }
     res.json(await revisarDolar({ forzarHorario: req.query.forzar === "1" }));
 });
+
 // ================== DIVISAS Y METALES ==================
-// Divisas: Frankfurter (tasas de referencia del BCE, gratis, sin llave)
-// Metales: gold-api.com (gratis, sin llave)
 const DIVISAS_EXTRA = [
     { codigo: "EUR", nombre: "Euro", bandera: "🇪🇺", unidad: 1 },
     { codigo: "GBP", nombre: "Libra esterlina", bandera: "🇬🇧", unidad: 1 },
@@ -587,7 +555,7 @@ const DIVISAS_EXTRA = [
     { codigo: "CNY", nombre: "Yuan chino", bandera: "🇨🇳", unidad: 1 }
 ];
 const GRAMOS_POR_ONZA = 31.1035;
-const GRAMOS_ORO_CENTENARIO = 37.5; // oro fino de un Centenario
+const GRAMOS_ORO_CENTENARIO = 37.5;
 
 const ARCHIVO_METALES = path.join(DATA_DIR, "metales.json");
 const cacheDivisas = { expira: 0, datos: null };
@@ -604,8 +572,7 @@ function fechaMexico() {
     return new Date().toLocaleDateString("en-CA", { timeZone: "America/Mexico_City" });
 }
 
-// Dólar (Banxico FIX) + otras divisas en pesos
-const HOSTS_FRANKFURTER = ["https://api.frankfurter.dev/v1", "https://api.frankfurter.app"]; // el 2º es el dominio anterior
+const HOSTS_FRANKFURTER = ["https://api.frankfurter.dev/v1", "https://api.frankfurter.app"];
 let erroresDivisas = [];
 
 async function obtenerDivisas() {
@@ -614,7 +581,6 @@ async function obtenerDivisas() {
     const lista = [];
     erroresDivisas = [];
 
-    // 1) Dólar: FIX de Banxico (el mismo del resto de la app)
     const serie = await obtenerSerie(SERIE_ID);
     if (serie) {
         const { diario } = procesarDatos(serie);
@@ -629,7 +595,6 @@ async function obtenerDivisas() {
         erroresDivisas.push("Banxico: sin datos");
     }
 
-    // 2) Resto: tasas de referencia del BCE vía Frankfurter (prueba un dominio y, si falla, el otro)
     const desde = new Date(Date.now() - 12 * 86400000).toISOString().slice(0, 10);
     const hasta = new Date().toISOString().slice(0, 10);
     const simbolos = ["MXN", ...DIVISAS_EXTRA.map(d => d.codigo)].join(",");
@@ -650,7 +615,7 @@ async function obtenerDivisas() {
         const previa = fechas.length > 1 ? json.rates[fechas[fechas.length - 2]] : null;
         DIVISAS_EXTRA.forEach(d => {
             if (!ultima[d.codigo] || !ultima.MXN) return;
-            const mxn = ultima.MXN / ultima[d.codigo];                          // pesos por 1 unidad
+            const mxn = ultima.MXN / ultima[d.codigo];
             const mxnPrevio = previa && previa[d.codigo] && previa.MXN ? previa.MXN / previa[d.codigo] : null;
             lista.push({
                 ...d,
@@ -662,7 +627,6 @@ async function obtenerDivisas() {
         });
     }
 
-    // lista completa: se guarda 30 min. Incompleta: solo 1 min, para reintentar pronto
     const completa = lista.length === DIVISAS_EXTRA.length + 1;
     if (lista.length) {
         cacheDivisas.datos = lista;
@@ -671,7 +635,6 @@ async function obtenerDivisas() {
     return lista;
 }
 
-// Oro y plata (precio internacional en dólares por onza troy)
 async function obtenerMetales(fixUSD) {
     if (cacheMetales.datos && Date.now() < cacheMetales.expira) return cacheMetales.datos;
     erroresMetales = [];
@@ -690,7 +653,6 @@ async function obtenerMetales(fixUSD) {
             const usd = Number(json.price);
             if (!usd) continue;
 
-            // cambio frente al último precio guardado de un día anterior
             const diasPrevios = Object.keys(historial.dias).filter(d => d < hoy).sort();
             const previo = diasPrevios.length ? historial.dias[diasPrevios[diasPrevios.length - 1]][m.codigo] : null;
             historial.dias[hoy] = { ...(historial.dias[hoy] || {}), [m.codigo]: usd };
@@ -709,9 +671,8 @@ async function obtenerMetales(fixUSD) {
         }
     }
 
-    // conserva solo los últimos 10 días
     Object.keys(historial.dias).sort().slice(0, -10).forEach(d => delete historial.dias[d]);
-    try { guardarJSON(ARCHIVO_METALES, historial); } catch (e) { /* sin permiso de escritura: se ignora */ }
+    try { guardarJSON(ARCHIVO_METALES, historial); } catch (e) { /* se ignora */ }
 
     if (lista.length) {
         cacheMetales.datos = lista;
@@ -743,10 +704,66 @@ app.get("/api/divisas", async (req, res) => {
         nota: "Precios de referencia. En casas de cambio y joyerías el precio de compra y de venta es distinto e incluye su margen."
     });
 });
+
+// 👉 Historial diario (~1.5 años) por divisa para la gráfica
+const cacheHistorialDivisa = {};
+
+app.get("/api/divisas/historial/:codigo", async (req, res) => {
+    const codigo = String(req.params.codigo || "USD").toUpperCase();
+
+    if (codigo === "USD") {
+        const serie = await obtenerSerie(SERIE_ID);
+        if (!serie) return res.status(500).json({ error: "No se pudo obtener datos de USD" });
+        const { diario } = procesarDatos(serie);
+        return res.json(diario.slice(-400));
+    }
+
+    const meta = DIVISAS_EXTRA.find(d => d.codigo === codigo);
+    if (!meta) return res.status(400).json({ error: "Divisa no soportada" });
+
+    const guardado = cacheHistorialDivisa[codigo];
+    if (guardado && Date.now() < guardado.expira) {
+        return res.json(guardado.datos);
+    }
+
+    const desde = new Date(Date.now() - 420 * 86400000).toISOString().slice(0, 10);
+    const hasta = new Date().toISOString().slice(0, 10);
+
+    let json = null;
+    for (const host of HOSTS_FRANKFURTER) {
+        try {
+            json = await pedirJSON(`${host}/${desde}..${hasta}?base=USD&symbols=MXN,${codigo}`);
+            break;
+        } catch (e) {
+            console.log(`Error historial ${codigo} en ${host}:`, e.message);
+        }
+    }
+
+    if (!json || !json.rates) {
+        return res.status(502).json({ error: `No se pudo obtener historial de ${codigo}` });
+    }
+
+    const fechas = Object.keys(json.rates).sort();
+    const diario = [];
+    fechas.forEach(fecha => {
+        const r = json.rates[fecha];
+        if (r && r.MXN && r[codigo]) {
+            const valor = (r.MXN / r[codigo]) * meta.unidad;
+            diario.push({ fecha, valor });
+        }
+    });
+
+    cacheHistorialDivisa[codigo] = {
+        expira: Date.now() + 60 * 60 * 1000,
+        datos: diario
+    };
+
+    res.json(diario);
+});
+
 // Servidor
 const PORT = process.env.PORT || 3001;
 app.listen(PORT, () => {
     console.log(`🚀 Backend corriendo en http://localhost:${PORT}`);
-    // revisión automática cada 15 minutos (solo actúa en horario y cuando hay un dato nuevo)
     setInterval(() => revisarDolar().catch(e => console.log("Error en revisión:", e.message)), 15 * 60 * 1000);
 });
